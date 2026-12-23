@@ -1,6 +1,8 @@
 //! TestHub `GET /api/automation` 을 폴링해 **진행 중인 테스트 단계**를 CYD `j[]` 용 `CiJob`(running)으로 바꾼다.
 //! 읽기 전용이다. URL 은 `~/.config/ci-status/testhub.url` 한 줄(예: `http://host:8090`)이며, 파일이 없으면 꺼진다
 //! (사내 주소를 저장소에 넣지 않기 위함). 실패·미진행이면 빈 목록이며 오류로 올리지 않는다.
+//! TestHub 는 로그인이 필요하므로 `~/.config/ci-status/testhub.token` 한 줄(TestHub 의 SECURITY_READ_TOKEN)을
+//! `x-security-read-token` 헤더로 보낸다. 파일이 없으면 헤더 없이 부른다(401 → 빈 목록).
 use crate::ci_status::{CiJob, CiState};
 use serde::Deserialize;
 use std::sync::{Arc, Mutex};
@@ -80,8 +82,19 @@ pub fn parse_scans(body: &str, now_epoch: u64) -> Vec<CiJob> {
         .collect()
 }
 
-fn url_path() ->Option<std::path::PathBuf> {
+fn url_path() -> Option<std::path::PathBuf> {
     dirs_next::home_dir().map(|h| h.join(".config/ci-status/testhub.url"))
+}
+
+fn token_path() -> Option<std::path::PathBuf> {
+    dirs_next::home_dir().map(|h| h.join(".config/ci-status/testhub.token"))
+}
+
+/// 토큰 파일의 첫 줄(앞뒤 공백 제거). 없거나 비었으면 None.
+fn read_token(path: &std::path::Path) -> Option<String> {
+    let s = std::fs::read_to_string(path).ok()?;
+    let t = s.lines().next().unwrap_or("").trim().to_string();
+    (!t.is_empty()).then_some(t)
 }
 
 /// `active` 가 true 인 run 의 running 단계만 변환한다. (서버가 끝난 run 의 단계를 "running" 으로 남겨두는 경우가 있어 `active` 로 거른다.)
@@ -131,9 +144,14 @@ pub fn spawn_poller(out: Shared) {
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_secs())
                         .unwrap_or(0);
+                    // 매번 다시 읽어 토큰 교체도 재시작 없이 반영한다.
+                    let token = token_path().and_then(|p| read_token(&p));
                     // 응답 JSON 에 제어문자가 섞이므로 파싱 전에 걷어낸다.
                     let get = |path: &str| {
-                        let req = client.get(format!("{base}{path}"));
+                        let mut req = client.get(format!("{base}{path}"));
+                        if let Some(t) = &token {
+                            req = req.header("x-security-read-token", t);
+                        }
                         async move {
                             match req.send().await {
                                 Ok(r) => r.text().await.map(|t| t.replace(|c: char| c.is_control(), "")).unwrap_or_default(),
@@ -186,6 +204,19 @@ mod tests {
         assert_eq!(j.len(), 1, "running 만");
         assert_eq!((j[0].name.as_str(), j[0].percent, j[0].started_at), ("Seqnex SECURITY", Some(42), 1794364627));
         assert!(parse_scans("garbage", 5).is_empty());
+    }
+
+    #[test]
+    fn token_file_first_line_trimmed_or_none() {
+        let dir = std::env::temp_dir().join(format!("aam-testhub-token-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("testhub.token");
+        std::fs::write(&p, "  abc123  \nignored\n").unwrap();
+        assert_eq!(read_token(&p).as_deref(), Some("abc123"));
+        std::fs::write(&p, "  \n").unwrap();
+        assert_eq!(read_token(&p), None, "빈 파일은 토큰 없음");
+        assert_eq!(read_token(&dir.join("none")), None, "파일 없음");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
